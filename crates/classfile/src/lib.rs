@@ -15,7 +15,10 @@ pub mod signature;
 mod sources;
 mod zip_file;
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::hash_map::Entry,
+    sync::{Arc, OnceLock},
+};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -150,9 +153,14 @@ impl ClassPath {
             containers,
             ..ClassPath::default()
         };
+        // 逐个追加时容量按倍数增长，十几万个类能空出几 MB；先按上限预留，被遮蔽的类不进
+        // `summaries`，最后再收回多出的部分
+        let total: usize = indexed.iter().map(Vec::len).sum();
+        res.summaries.reserve_exact(total);
         for (container_idx, summaries) in indexed.into_iter().enumerate() {
             res.add_summaries(container_idx as u32, summaries);
         }
+        res.summaries.shrink_to_fit();
         res.sort_names();
         res
     }
@@ -168,11 +176,13 @@ impl ClassPath {
         res
     }
 
+    // 同一个父类型名、同一个被遮蔽的类名在各个容器里各读出一份字符串；改用表里已有的键
+    // （`SmolStr` 克隆只增加引用计数），重复的那份随即释放。查表本来就要做，不多查一次。
     fn add_summaries(&mut self, container_idx: u32, summaries: Vec<ClassSummary>) {
-        for summary in summaries {
-            if self.classes.contains_key(&summary.name) {
+        for mut summary in summaries {
+            if let Some((name, _)) = self.classes.get_key_value(&summary.name) {
                 self.shadowed
-                    .entry(summary.name)
+                    .entry(name.clone())
                     .or_default()
                     .push(container_idx);
                 continue;
@@ -187,11 +197,20 @@ impl ClassPath {
             );
             self.register_package(&summary.name);
             if !summary.is_anonymous_or_local() {
-                for parent in summary.super_name.iter().chain(summary.interfaces.iter()) {
-                    self.subtypes
-                        .entry(parent.clone())
-                        .or_default()
-                        .push(summary_idx);
+                for parent in summary
+                    .super_name
+                    .iter_mut()
+                    .chain(summary.interfaces.iter_mut())
+                {
+                    match self.subtypes.entry(parent.clone()) {
+                        Entry::Occupied(mut entry) => {
+                            *parent = entry.key().clone();
+                            entry.get_mut().push(summary_idx);
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(vec![summary_idx]);
+                        }
+                    }
                 }
             }
             self.summaries.push(summary);
