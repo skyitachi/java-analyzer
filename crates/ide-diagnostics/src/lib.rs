@@ -546,7 +546,8 @@ pub(crate) fn file_bodies_syntax(db: &dyn Db, file: SourceFile) -> Vec<(BodyId, 
         .collect()
 }
 
-#[salsa::tracked]
+// 每个文件的体列表：按文件缓存，超过上限的旧文件按 LRU 淘汰，避免大工程所有文件的列表常驻。
+#[salsa::tracked(lru = 256)]
 fn bodies_tracked(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<BodyId>> {
     std::sync::Arc::new(compute_bodies_in_file(db, file))
 }
@@ -633,8 +634,8 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for body in &view.bodies {
         view.db.unwind_if_revision_cancelled();
         let result = body.result(view);
-        for diag in result.diagnostics() {
-            let (message, code) = match &diag.kind {
+        for (range, kind) in result.diagnostics() {
+            let (message, code) = match kind {
                 InferDiagnosticKind::UnresolvedName { name } => (
                     base_db::tr!("无法解析符号 `{name}`", "Cannot resolve symbol `{name}`"),
                     DiagnosticCode::UnresolvedName,
@@ -941,7 +942,7 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 ),
             };
             out.push(Diagnostic {
-                range: diag.range,
+                range,
                 message,
                 severity: Severity::Error,
                 code,
@@ -990,8 +991,9 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
 }
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
-/// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。
-#[salsa::tracked]
+/// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。按文件 LRU 淘汰，避免
+/// 大工程所有文件的集合常驻。
+#[salsa::tracked(lru = 256)]
 fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let tree = hir::item_tree(db, file);
     let mut known: FxHashSet<String> = tree
@@ -1891,7 +1893,7 @@ fn unused_locals(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
         }
-        for (local, used) in result.locals().iter().zip(used) {
+        for (id, (local, used)) in result.locals().iter().zip(used).enumerate() {
             // 形参、catch 参数、lambda 参数、模式变量没用到很常见，不提示；
             // `for (E e : xs) n++;` 这种只为计数的遍历也一样
             let reportable = local.kind == hir::LocalKind::Local;
@@ -1902,7 +1904,7 @@ fn unused_locals(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 continue;
             }
             out.push(Diagnostic {
-                range: local.decl_range,
+                range: result.local_decl_range(id as u32),
                 message: base_db::tr!(
                     "局部变量 `{}` 从未被使用",
                     "Local variable `{}` is never used",
@@ -1966,18 +1968,19 @@ fn unused_parameters(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
         }
-        for (local, used) in result.locals().iter().zip(used) {
+        for (id, (local, used)) in result.locals().iter().zip(used).enumerate() {
+            let decl_range = result.local_decl_range(id as u32);
             let intentionally_unused = local.name.starts_with('_')
                 || matches!(&*local.name, "ignored" | "ignore" | "unused");
             if used
                 || local.kind != hir::LocalKind::Param
-                || !params_range.contains_range(local.decl_range)
+                || !params_range.contains_range(decl_range)
                 || intentionally_unused
             {
                 continue;
             }
             out.push(Diagnostic {
-                range: local.decl_range,
+                range: decl_range,
                 message: base_db::tr!(
                     "形参 `{}` 从未被使用",
                     "Parameter `{}` is never used",
@@ -2188,7 +2191,8 @@ pub fn whole_file_diagnostics(
     compute_diagnostics(db, file, config, Split::WholeFile)
 }
 
-#[salsa::tracked]
+// 文件级诊断结果按文件缓存，超过上限按 LRU 淘汰，避免全工程所有文件的诊断常驻。
+#[salsa::tracked(lru = 256)]
 fn default_diagnostics(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<Diagnostic>> {
     std::sync::Arc::new(compute_diagnostics(
         db,
@@ -2584,14 +2588,14 @@ fn full_groups(view: &View<'_>, groups: &mut Groups) {
 /// 的起点（见 [`hir::BodyTree`]）。
 ///
 /// 只依赖体所在的成员、外层的声明头和签名级的查询：别的体里的编辑、让这个体挪动位置的编辑
-/// 都不会让它重新执行。
-#[salsa::tracked]
+/// 都不会让它重新执行。按 LRU 淘汰，避免全工程所有体的检查结果常驻内存。
+#[salsa::tracked(lru = 2048)]
 fn body_basic(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> BodyChecks {
     in_body_tree(db, body, basic_groups)
 }
 
-/// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
-#[salsa::tracked]
+/// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。同样按 LRU 淘汰。
+#[salsa::tracked(lru = 2048)]
 fn body_full(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> BodyChecks {
     in_body_tree(db, body, full_groups)
 }

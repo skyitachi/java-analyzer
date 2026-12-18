@@ -15,8 +15,8 @@ use syntax::{
 use crate::{view::View, Diagnostic, DiagnosticCode, Severity};
 
 /// 文件里所有方法引用（`x::foo`）的方法名。每次编辑后重新计算，但结果通常不变：
-/// 单独检查一个体时只依赖它，不依赖整个文件的语法树。
-#[salsa::tracked]
+/// 单独检查一个体时只依赖它，不依赖整个文件的语法树。按文件 LRU 淘汰避免常驻。
+#[salsa::tracked(lru = 256)]
 fn method_ref_names(db: &dyn Db, file: SourceFile) -> Arc<Vec<String>> {
     let root = base_db::parse(db, file).syntax_node();
     let names = root
