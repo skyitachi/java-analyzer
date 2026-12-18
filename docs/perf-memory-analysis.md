@@ -165,3 +165,130 @@
   - 为 `self.classes` 预留容量（目前仅 `summaries` 做了 `reserve_exact`）。
 - `crates/project-model/src/maven.rs`：
   - 针对非 BOM 的大型 `<parent>` `<dependencyManagement>` 继承场景（对照组峰值约 94 MB），在子模块未覆盖相关属性时可考虑复用父级 `own` 表。
+
+## 6. Salsa 缓存内存归因与 P0 / P1 / P2 优化
+
+### 6.1 测量方法与工程规模
+
+除前文的 Maven / `ClassPath` 基准外，另外用一个独立的 release 分析程序（包装 `std::alloc::System` 的计数 `GlobalAlloc` 统计精确 `live_bytes` / `peak_bytes`，并读取 `/proc/self/status` 的 `VmRSS` / `VmHWM`）把一次完整全量分析拆成 Stage 0–11，在每个阶段前后记录活堆。被分析的两个真实工程：
+
+| 项目 | 构建 / 依赖 | 工作区源码 | 声明 / 体 / 表达式 / 诊断 |
+|---|---|---|---|
+| `spring-ai-alibaba` | Maven；12 个模块、588 个库；JDK 17；类路径 155,241 个类 | 564 个文件、100,689 行 | 1,057 个类 ID、5,748 个方法、2,335 个字段；7,002 个体、100,442 个表达式（99.7% 类型已知）、1,093 条诊断 |
+| `elasticsearch` | Gradle；418 个模块、647 个库；JDK 21；类路径 306,323 个类 | 26,642 个文件、5,220,063 行 | 45,521 个类 ID、317,936 个方法、106,327 个字段；378,779 个体、7,280,799 个表达式（99.6% 类型已知）、51,370 条诊断 |
+
+Stage 定义：Stage 0 进程基线；1 `load_projects`；2 `build_class_path`；3 加载源码 + `Vfs` + `AnalysisHost.apply_change`；4 全量 `item_tree_and_map`；5 `prime_caches`；6 工作区签名（`class_data` / `supertypes` / 成员签名）；7 全体推断（`body_source` / `infer_tracked` / `infer_located`）；8 `body_tree_tracked`；9 `ide_diagnostics::diagnostics`；10 触发 salsa LRU 淘汰（`AnalysisHost::trigger_lru_eviction()`，不推进 revision）；11 释放全部分析状态做泄漏检查。
+
+### 6.2 Stage 0–11 内存归因摘要（P0 + P1 之后）
+
+| Stage | `spring-ai-alibaba` 阶段增量（字节） | `elasticsearch` 阶段增量（字节） | 说明 |
+|---|---:|---:|---|
+| 0 进程基线 | 3,115 | 3,111 | 接近 0 |
+| 1 `load_projects` | 247,301 | 1,313,670 | 峰值在一次性构建工程模型时短暂达到 ~23.8 MB / ~42.9 MB |
+| 2 `build_class_path` | 55,044,756 | 108,166,134 | `ClassPath` 常驻 |
+| 3 源码 + `Vfs` + `apply_change` | 7,448,762 | 475,125,553 | |
+| 4 `item_tree_and_map` | 8,020,360 | 430,195,792 | |
+| 5 `prime_caches` | 47,140,752 | 168,021,424 | 符号 / 类型 / 二进制索引 |
+| 6 工作区签名 | 14,914,129 | 396,654,496 | `ClassData` / `MethodSig` / `FieldSig` |
+| 7 全体推断 | **74,297,292** | **3,763,301,997** | 见 6.4：相对 Pre-P0 已压缩约 11.0% / 13.7% |
+| 8 `body_tree_tracked` | 5,982,068 | 302,359,228 | 每体第二份 `GreenNode` |
+| 9 诊断 | 19,412,733 | 957,612,786 | 文件 / 体级检查结果与辅助查询 |
+| 10 `trigger_lru_eviction()` | **-11,480,784** | **-3,047,847,591** | 本轮活堆：**221,030,400** / **3,554,906,498**；释放 Stage 9 的 4.94% / 46.16% |
+| 11 释放全部状态 | -220,915,200 | -3,554,791,274 | 残留 115,200 B / 115,224 B，无泄漏；耗时 16.4 ms / 2,843.4 ms |
+
+### 6.3 三部分优化内容
+
+**P0：Salsa LRU 上限（11 个体 / 诊断级查询）**
+
+为全量分析后才需要一次性常驻的查询加 `#[salsa::tracked(lru = ...)]`：
+
+- `lru = 2048`（7 个）：`body_source`、`infer_located`、`infer_tracked`（`hir-ty`）；`body_tree_tracked`（`hir-ty`）；`body_basic`、`body_full`（`ide-diagnostics`）；`file_contains`（`ide-diagnostics`）。
+- `lru = 256`（4 个）：`bodies_tracked`、`known_type_names`、`default_diagnostics`（`ide-diagnostics`）；`method_ref_names`（`ide-diagnostics`）。
+
+**P1：紧凑 `BodyInference` 与零克隆 `InferenceResult`**
+
+- 推断过程改用 `BodyInferenceBuilder` 持有可变 `FxHashMap<TextRange, T>` 和 `Vec`；推断结束时 `finish()` 把每张哈希表经 `freeze_map` 转成 `Vec<(TextRange, T)>`、按 `(start, end)` 排序并收成 `Box<[(TextRange, T)]>`，`locals` / `diagnostics` 也 `into_boxed_slice()`。`lookup_range` 对有序切片做 `binary_search_by_key`。
+- `InferenceResult` 从“`Arc<BodyInference>` + 复制并平移过的 `Vec<LocalData>` + `Vec<InferDiagnostic>`”缩减为仅 `{ offset: TextSize, data: Arc<BodyInference> }`；`InferenceResult::new` 不再分配任何 `Vec`。`LocalData::decl_range` 改为 `pub(crate)`，对外通过 `local_decl_range` / `local_with_range` / `locals_with_ranges` 按偏移即时换算；`diagnostics()` 返回零堆分配的 `(TextRange, &InferDiagnosticKind)` 迭代器；`locals()` / `local()` 保持零拷贝。
+- `size_of::<InferenceResult>()` 从 **64 B 降到 16 B（-75%）**；`LocalData` 72 B、`InferDiagnostic` 88 B 不变，但每个体的存储不再带哈希表桶 / 稀疏容量，且 `infer_located` 不再复制 locals 与 diagnostics。
+
+**P2：LSP 空闲 / `didClose` 触发 Salsa LRU 回收**
+
+- `ide::AnalysisHost::trigger_lru_eviction(&mut self)` 直接调用 `salsa::Database::trigger_lru_eviction`：不推进 revision、不使未超限缓存失效。
+- `java-analyzer::task_pool::TaskPool` 增加 `Arc<AtomicUsize>` 在途任务计数和 RAII `Drop` 守卫（任务完成或 panic 展开都会递减），提供 `is_idle()`。
+- `java-analyzer::GlobalState` 增加 `lru_gc_at` 计时器：`didCloseTextDocument` 安排 5 秒后回收，每次回复 LSP 请求安排 30 秒后回收（保留更早的截止时间）；到点时若线程池不空闲、仍有未回复请求、正在预热 / 导入、存在 `pending_opens` 或 `library_scans`，则 5 秒后再检查且绝不打断活跃工作；否则调用 `host.trigger_lru_eviction()` 和 `release_idle_worker_memory()` 把 mimalloc 空闲页还给系统。
+
+### 6.4 精确堆对比：Pre-P0 vs P0 vs P0 + P1
+
+`size_of`：`InferenceResult` 64 B → 16 B；Stage 10 本轮用 `trigger_lru_eviction()`（不推进 revision、零分配）完成，P0 列用一次 1 文件低耐久度编辑推进 revision 触发淘汰。
+
+#### `spring-ai-alibaba`（564 文件 / 7,002 体）
+
+| 指标 | Pre-P0 | P0 | P0 + P1 | P0+P1 相对 Pre-P0 | P0+P1 相对 P0 |
+|---|---:|---:|---:|---:|---:|
+| Stage 7 推断增量 | 83,469,660 B（83.47 MB） | 83,908,520 B（83.91 MB） | **74,297,292 B（74.30 MB）** | **-9,172,368 B（-10.99%）** | -9,611,228 B（-11.45%） |
+| Stage 7 平均每体 | 11,920.8 B | 11,983.5 B | **10,610.9 B** | -1,309.9 B | -1,372.6 B |
+| Stage 9 活堆 | 241,249,269 B（241.25 MB） | 242,365,577 B（242.37 MB） | **232,511,184 B（232.51 MB）** | -8,738,085 B（-3.62%） | -9,854,393 B（-4.07%） |
+| Stage 10 淘汰后活堆 | 237,973,117 B（237.97 MB） | 228,212,223 B（228.21 MB） | **221,030,400 B（221.03 MB）** | **-16,942,717 B（-7.12%）** | -7,181,823 B（-3.15%） |
+| Stage 9 → 10 净释放 | 3,276,152 B（1.36%） | 14,153,354 B（5.84%） | **11,480,784 B（4.94%）** | +8,204,632 B | -2,672,570 B |
+
+#### `elasticsearch`（26,642 文件 / 378,779 体）
+
+| 指标 | Pre-P0 | P0 | P0 + P1 | P0+P1 相对 Pre-P0 | P0+P1 相对 P0 |
+|---|---:|---:|---:|---:|---:|
+| Stage 7 推断增量 | 4,358,517,320 B（4,358.52 MB） | 4,401,189,370 B（4,401.19 MB） | **3,763,301,997 B（3,763.30 MB）** | **-595,215,323 B（-13.66%）** | -637,887,373 B（-14.49%） |
+| Stage 7 平均每体 | 11,506.8 B | 11,619.4 B | **9,935.4 B** | -1,571.4 B | -1,684.1 B |
+| Stage 9 活堆 | 7,163,924,506 B（7,163.92 MB） | 7,240,270,541 B（7,240.27 MB） | **6,602,754,089 B（6,602.75 MB）** | -561,170,417 B（-7.83%） | -637,516,452 B（-8.81%） |
+| Stage 10 淘汰后活堆 | 6,862,917,479 B（6,862.92 MB） | 3,587,766,080 B（3,587.77 MB） | **3,554,906,498 B（3,554.91 MB）** | **-3,308,010,981 B（-48.20%）** | -32,859,582 B（-0.92%） |
+| Stage 9 → 10 净释放 | 301,007,027 B（4.20%） | 3,652,504,461 B（50.45%） | **3,047,847,591 B（46.16%）** | +2,746,840,564 B | -604,656,870 B |
+
+说明：
+
+- Stage 7 增量直接体现 P1 的压缩效果（体推断结果在所有体上不再使用哈希表和重复 `Vec`）：spring-ai-alibaba -11.0%，elasticsearch -13.7%（相对 Pre-P0），两者平均每体推断内存从 ~11.5–11.9 KB 降到 ~9.9–10.6 KB。
+- Stage 10 是 P0 + P1 叠加后的结果：spring-ai-alibaba 相对 Pre-P0 减少 16.94 MB（-7.12%）；elasticsearch 相对 Pre-P0 减少 3.31 GB（-48.20%）。相对 P0，elasticsearch Stage 10 只再降 32.86 MB（-0.92%），因为 378,779 个体远超 2,048 的 LRU 上限，P0 的淘汰已经释放了大部分体查询值，P1 在淘汰后的主要收益集中在前述 Stage 7 活堆和 Stage 9 峰值上。
+
+### 6.5 端到端 Release CLI（`mimalloc`）
+
+#### `java-analyzer analysis-stats spring-ai-alibaba`（每次 2 轮）
+
+功能输出一致（588 个库、155,241 个类、564 个文件 / 100,689 行、8,202 个符号、0 个语法错误、2 个语义错误、99.7% 表达式类型已知、诊断计数相同）。各编辑类型的重新推断体数量完全一致（例如方法体内插入/删除字符、插入语句、改局部变量名均为当前文件 33 / 589、依赖文件 0 / 195）。
+
+| 指标 | Pre-P0 第 1 / 第 2 次 | P0 第 1 / 第 2 次 | P0 + P1 第 1 / 第 2 次 | 中位数 Δ（Pre-P0 → P0+P1） |
+|---|---|---|---|---:|
+| 总墙钟时间 | 21.48 / 22.23 s | 22.54 / 22.46 s | 23.23 / 23.81 s | +1.66 s（+7.6%） |
+| `/usr/bin/time -v` Max RSS | 521,268 KB 中位（517,576 / 524,960） | 520,742 KB（520,536 / 520,948） | **504,286 KB（507,552 / 501,020）** | **-16,982 KB（-3.26%）** |
+| 进程内打印内存峰值 | 505 / 513 MB | 508 / 509 MB | **496 / 489 MB** | **-16.5 MB（-3.24%）** |
+| 工程导入阶段 | 1.22 / 1.19 s | 1.26 / 1.23 s | 1.33 / 1.24 s | +0.08 s |
+| 类路径阶段 | 74.46 / 78.55 ms | 79.04 / 80.93 ms | 78.35 / 82.32 ms | +6.83 ms |
+| 全量推断阶段 | 451.98 / 456.18 ms | 502.38 / 466.26 ms | 517.49 / 510.47 ms | +60 ms（+13.2%） |
+| 补全命中率采样耗时 | 4.42 / 4.38 s | 4.72 / 4.76 s | 4.75 / 4.89 s | +0.42 s（+9.5%） |
+| 编辑后延迟阶段 | 14.30 / 15.10 s | 14.91 / 14.91 s | 15.51 / 16.05 s | +1.08 s（+7.3%） |
+
+请求延迟（热缓存 p50）保持同一量级：补全 110.17 / 104.68 µs（Pre-P0）→ 106.86 / 104.84 µs（P0+P1）；悬停 5.81 / 5.55 → 5.54 / 5.42 µs；跳转 4.08 / 4.00 → 3.95 / 3.91 µs；代码操作 90.43 / 87.87 → 88.51 / 87.02 µs；查找引用 503.76 / 501.17 → 498.08 / 458.00 µs；重命名 10.63 / 10.34 → 10.18 / 10.16 µs。端到端内存峰值下降约 16–17 MB，推断阶段排序 / 冻结与编辑延迟有约 5–13% 的小幅上升（部分落在历史基线波动范围内）。
+
+#### `java-analyzer analysis-stats elasticsearch`（热缓存单轮）
+
+| 指标 | Pre-P0 热缓存 | P0 + P1 热缓存 | 变化 |
+|---|---:|---:|---:|
+| `/usr/bin/time -v` Max RSS | 7,865,096 KB | **7,123,860 KB** | **-741,236 KB（-9.42%）** |
+| 进程内打印内存峰值 | 7,681 MB | **6,957 MB** | **-724 MB（-9.43%）** |
+| 总墙钟时间 | 3:17.37 | 3:28.37 | +11.00 s（+5.57%） |
+| 工程导入 / 类路径 | 1.93 s / 166.15 ms | 1.96 s / 165.67 ms | 基本持平 |
+| 符号索引 | 6.18 s | 6.33 s | +0.15 s |
+| 全量推断 | 38.41 s | 41.68 s | +3.27 s（+8.51%） |
+| 补全命中率采样 | 40.77 s | 43.06 s | +2.29 s（+5.62%） |
+| 编辑后延迟阶段 | 85.89 s | 92.11 s | +6.22 s（+7.24%） |
+| 补全请求 p50 / 悬停 p50 / 跳转 p50 | 176.08 / 8.92 / 5.08 µs | 177.80 / 9.03 / 5.21 µs | +1% ~ +2.6% |
+
+功能输出一致：34 个语法错误、3,144 条语义错误、99.6% 类型已知率、诊断计数相同。P1 在端到端 `mimalloc` 进程中带来约 724 MB 峰值 RSS 下降（-9.4%），代价是全量推断和编辑阶段约 5–8% 的额外耗时，主要来自推断结束时对哈希表排序冻结为连续数组。
+
+### 6.6 架构说明：Salsa 0.23 的 `evict_value_from_memo_for` 与全仓扫描的残留内存
+
+Salsa 0.23 的 LRU 淘汰在 `function/memo.rs::evict_value_from_memo_for` 中只把 `memo.value = None`，并不删除 `Memo` 条目、`QueryRevisions`（含记录的 `QueryEdge` 依赖边列表）以及查询键 / interner 键；这些结构要到数据库释放或相关失效时才回收。因此：
+
+- 在全仓一次扫完 378,779 个体后，即使 LRU 把体级值淘汰干净，依赖图边、查询 / interner 键，以及未加 LRU 的按文件 / 按类签名缓存（`ClassData`、`body_tree` 等非体级缓存）仍会在 Stage 10 后留下约 3.55 GB（其中 Stage 6 之前约 1.58 GB，剩余约 1.97 GB 是体 / 诊断阶段的依赖与键开销）。这部分不是泄漏（Stage 11 回落到 ~115 KB），但解释了为什么 P0 在全仓扫描上最多只能释放约 50% 活堆，而 P1 的 Stage 7 压缩收益会在 Stage 10 淘汰后部分被“释放得少”抵消。
+- 在 LSP 增量使用场景中，每次 revision 只计算打开文件及其邻域的体，LRU 上限（256 个文件 / 2,048 个体）把工作集限制在有界范围内，依赖边也主要来自近期计算过的少量体；P2 在空闲 30 秒或 `didClose` 后 5 秒调用不推进 revision 的 `trigger_lru_eviction()` 及时释放值，再用 `release_idle_worker_memory()` 让 mimalloc 归还空闲页，因此比全仓一次性扫描更能体现 LRU 的内存收益，也不会因推进 revision 使未超限缓存失效或打断用户输入。
+
+### 6.7 测试验证
+
+- `cargo test --workspace` 全量通过，0 失败（仅 `decompiler` 1 个既有 ignored）；其中 `ide` **387 passed**（含新增 `incremental_tests::trigger_lru_eviction_keeps_cached_queries_valid`，验证 `trigger_lru_eviction()` 后缓存查询与高耐久度查询零重算、编辑后仍只重推断受影响的一个体）、`ide_diagnostics` **440 passed**、`ide_completion` **78 passed**、`ide_db` **38 passed**、`java_analyzer` **132 passed**（含新增 `task_pool::tests::is_idle_tracks_in_flight_jobs`）、`classfile` 22、`project_model` 131、`hir_def` 36、`hir` 2、`base_db` 7、`dap` 56 + 31、`parser` 16、`vfs` 12、`syntax` 23、`xtask` 4。
+- 修改文件编译零警告；端到端 `analysis-stats` 在 `spring-ai-alibaba` 和 `elasticsearch` 上的语法错误、语义错误、类型已知率与诊断计数均与优化前完全一致。
