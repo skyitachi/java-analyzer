@@ -258,6 +258,11 @@ impl AnalysisHost {
         &self.db
     }
 
+    /// 立即执行 salsa 的 LRU 淘汰（不推进 revision，不使未超限缓存失效）。
+    pub fn trigger_lru_eviction(&mut self) {
+        salsa::Database::trigger_lru_eviction(&mut self.db);
+    }
+
     /// 应用变更。会先取消所有快照上正在进行的查询，并等它们退出。
     ///
     /// 输入的耐久度（durability）：依赖库和工程结构几乎不变（高）；大工程里导入时读进来的

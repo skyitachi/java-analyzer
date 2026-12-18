@@ -7,6 +7,10 @@
 //!
 //! 每个工作线程按固定的优先级顺序取任务：先看高档队列，再看自己被允许处理的低档队列。
 
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::thread;
 
 use crossbeam_channel::{unbounded, Receiver, Select, Sender};
@@ -24,6 +28,17 @@ pub struct TaskPool {
     high: Sender<Job>,
     normal: Sender<Job>,
     background: Sender<Job>,
+    /// 已经提交、还没执行完的任务数（含排队中）。
+    in_flight: Arc<AtomicUsize>,
+}
+
+/// 任务结束（正常返回或 panic 展开）时把在途计数减一。
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 fn worker(queues: Vec<Receiver<Job>>) {
@@ -99,7 +114,13 @@ impl TaskPool {
             high,
             normal,
             background,
+            in_flight: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// 没有排队或正在执行的任务时为真。
+    pub fn is_idle(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) == 0
     }
 
     pub fn spawn(&self, tier: Tier, job: impl FnOnce() + Send + 'static) {
@@ -108,7 +129,63 @@ impl TaskPool {
             Tier::Normal => &self.normal,
             Tier::Background => &self.background,
         };
-        // 工作线程只在进程退出时结束，发送不会失败
-        let _ = queue.send(Box::new(job));
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        // 发送失败（工作线程都已退出）时闭包被丢弃，guard 随之把计数减回去
+        let guard = InFlightGuard(Arc::clone(&self.in_flight));
+        // 工作线程只在进程退出时结束，通常不会发送失败
+        let _ = queue.send(Box::new(move || {
+            let _guard = guard;
+            job();
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn is_idle_tracks_in_flight_jobs() {
+        let pool = TaskPool::new();
+        assert!(pool.is_idle());
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        pool.spawn(Tier::Background, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("后台任务未启动");
+        assert!(!pool.is_idle());
+
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !pool.is_idle() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pool.is_idle());
+
+        // 第二个任务排队 / 执行期间同样算在途，全部结束后才重新空闲
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (second_started_tx, second_started_rx) = mpsc::channel();
+        pool.spawn(Tier::High, move || {
+            let _ = second_started_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        second_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("高优先级任务未启动");
+        assert!(!pool.is_idle());
+        gate_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !pool.is_idle() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pool.is_idle());
     }
 }

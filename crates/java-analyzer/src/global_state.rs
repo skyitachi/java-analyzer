@@ -202,6 +202,8 @@ pub struct GlobalState {
     task_rx: Receiver<Task>,
     pool: TaskPool,
     req_queue: lsp_server::ReqQueue<(String, Instant), ResponseHandler>,
+    /// 还没回复的客户端请求数（lsp-server 的 `Incoming` 没有暴露 `is_empty`，这里同步记录）。
+    pending_requests: usize,
     host: AnalysisHost,
     vfs: Arc<RwLock<Vfs>>,
     pub(crate) config: Arc<Config>,
@@ -246,6 +248,8 @@ pub struct GlobalState {
     class_path_refresh_at: Option<Instant>,
     /// 什么时候再试着释放被取代的旧缓存（见 [`Self::release_replaced_results`]）
     release_replaced_at: Option<Instant>,
+    /// 什么时候空闲回收 salsa 的 LRU 缓存（关闭文件后 5 秒，请求结束后 30 秒）
+    lru_gc_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
     /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件
@@ -281,6 +285,7 @@ impl GlobalState {
             task_rx,
             pool: TaskPool::new(),
             req_queue: lsp_server::ReqQueue::default(),
+            pending_requests: 0,
             host: AnalysisHost::new(),
             vfs: Arc::new(RwLock::new(Vfs::default())),
             config: Arc::new(config),
@@ -309,6 +314,7 @@ impl GlobalState {
             diagnostic_refresh_at: None,
             class_path_refresh_at: None,
             release_replaced_at: None,
+            lru_gc_at: None,
             watcher: None,
             pending_skeletons: Vec::new(),
             skeleton_done: Default::default(),
@@ -365,6 +371,10 @@ impl GlobalState {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let lru_gc_timer = match self.lru_gc_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
             select! {
                 recv(connection.receiver) -> message => {
                     let Ok(message) = message else { return Ok(()) };
@@ -409,6 +419,9 @@ impl GlobalState {
                     self.reload_class_path();
                 }
                 recv(release_replaced_timer) -> _ => self.release_replaced_results(),
+                recv(lru_gc_timer) -> _ => {
+                    self.run_lru_gc();
+                }
             }
             self.process_changes();
             self.download_wanted_sources();
@@ -447,9 +460,37 @@ impl GlobalState {
     /// 回复一个请求。已经被取消（并回复过）的请求不再回复。
     fn respond(&mut self, response: Response) {
         if let Some((method, start)) = self.req_queue.incoming.complete(&response.id) {
+            self.pending_requests = self.pending_requests.saturating_sub(1);
             tracing::debug!("{method} 耗时 {:?}", start.elapsed());
             self.send(Message::Response(response));
+            // 浏览、悬停、诊断之类的请求之后没有编辑也会一直占着缓存：空闲一段时间后回收
+            self.schedule_lru_gc(Duration::from_secs(30));
         }
+    }
+
+    /// 安排空闲时回收 salsa 的 LRU 缓存；已有更早的截止时间就保留它（比如关闭文件后的 5 秒）。
+    fn schedule_lru_gc(&mut self, delay: Duration) {
+        let target = Instant::now() + delay;
+        if self.lru_gc_at.is_none_or(|at| target < at) {
+            self.lru_gc_at = Some(target);
+        }
+    }
+
+    /// 定时器到点：线程池和主线程都闲着才真正回收，否则 5 秒后再看。
+    fn run_lru_gc(&mut self) {
+        if !self.pool.is_idle()
+            || self.pending_requests > 0
+            || self.priming
+            || self.loading
+            || !self.pending_opens.is_empty()
+            || !self.library_scans.is_empty()
+        {
+            self.lru_gc_at = Some(Instant::now() + Duration::from_secs(5));
+            return;
+        }
+        self.lru_gc_at = None;
+        self.host.trigger_lru_eviction();
+        crate::release_idle_worker_memory();
     }
 
     pub(crate) fn show_message(&self, typ: lsp_types::MessageType, message: String) {
@@ -548,6 +589,7 @@ impl GlobalState {
         self.req_queue
             .incoming
             .register(request.id.clone(), (request.method.clone(), Instant::now()));
+        self.pending_requests += 1;
 
         if self.shutdown_requested {
             self.respond(Response::new_err(
@@ -975,6 +1017,7 @@ impl GlobalState {
                 };
                 // 立刻回复"已取消"；任务稍后算完时发现请求已不在队列里，结果被丢弃
                 if let Some(response) = self.req_queue.incoming.cancel(id) {
+                    self.pending_requests = self.pending_requests.saturating_sub(1);
                     self.send(Message::Response(response));
                 }
             }
@@ -1084,6 +1127,8 @@ impl GlobalState {
                         version: None,
                     });
                 }
+                // 关闭文件后稍等片刻（合并连续的关闭），空闲时回收不再需要的 LRU 缓存
+                self.schedule_lru_gc(Duration::from_secs(5));
             }
             notif::DidSaveTextDocument::METHOD => {
                 let Some(p) = params::<notif::DidSaveTextDocument>(notification) else {
