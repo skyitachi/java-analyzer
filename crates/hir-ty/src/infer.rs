@@ -763,6 +763,13 @@ impl BodySource {
     }
 }
 
+pub(crate) fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    let cap = if suspend { usize::MAX } else { 2048 };
+    body_source::set_lru_capacity(db, cap);
+    infer_located::set_lru_capacity(db, cap);
+    infer_tracked::set_lru_capacity(db, cap);
+}
+
 // 体推断时用到，保存的是语法树子树（GreenNode）。按 LRU 淘汰后，大工程不会让所有体的语法
 // 子树常驻，base_db::parse 的 LRU 也才能真正把不再被引用的语法树释放掉。
 #[salsa::tracked(lru = 2048)]

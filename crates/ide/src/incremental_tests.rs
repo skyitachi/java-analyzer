@@ -646,7 +646,11 @@ fn trigger_lru_eviction_keeps_cached_queries_valid() {
     let before = { host.analysis().diagnostics(main, &config).unwrap() };
     assert!(!before.is_empty(), "预置的测试代码应该有推断诊断");
 
-    host.trigger_lru_eviction();
+    let snapshot = host.analysis();
+    assert!(!host.trigger_lru_eviction());
+    drop(snapshot);
+
+    assert!(host.trigger_lru_eviction());
 
     let (after, executed, validated) = host
         .analysis()

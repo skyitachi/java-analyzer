@@ -202,8 +202,6 @@ pub struct GlobalState {
     task_rx: Receiver<Task>,
     pool: TaskPool,
     req_queue: lsp_server::ReqQueue<(String, Instant), ResponseHandler>,
-    /// 还没回复的客户端请求数（lsp-server 的 `Incoming` 没有暴露 `is_empty`，这里同步记录）。
-    pending_requests: usize,
     host: AnalysisHost,
     vfs: Arc<RwLock<Vfs>>,
     pub(crate) config: Arc<Config>,
@@ -285,7 +283,6 @@ impl GlobalState {
             task_rx,
             pool: TaskPool::new(),
             req_queue: lsp_server::ReqQueue::default(),
-            pending_requests: 0,
             host: AnalysisHost::new(),
             vfs: Arc::new(RwLock::new(Vfs::default())),
             config: Arc::new(config),
@@ -460,36 +457,38 @@ impl GlobalState {
     /// 回复一个请求。已经被取消（并回复过）的请求不再回复。
     fn respond(&mut self, response: Response) {
         if let Some((method, start)) = self.req_queue.incoming.complete(&response.id) {
-            self.pending_requests = self.pending_requests.saturating_sub(1);
             tracing::debug!("{method} 耗时 {:?}", start.elapsed());
             self.send(Message::Response(response));
             // 浏览、悬停、诊断之类的请求之后没有编辑也会一直占着缓存：空闲一段时间后回收
-            self.schedule_lru_gc(Duration::from_secs(30));
+            self.lru_gc_at = Some(Instant::now() + Duration::from_secs(30));
         }
     }
 
-    /// 安排空闲时回收 salsa 的 LRU 缓存；已有更早的截止时间就保留它（比如关闭文件后的 5 秒）。
-    fn schedule_lru_gc(&mut self, delay: Duration) {
+    /// 安排较短延迟后回收 salsa 的 LRU 缓存（如关闭文件后 5 秒）；已有更早的截止时间就保留它。
+    fn schedule_lru_gc_soon(&mut self, delay: Duration) {
         let target = Instant::now() + delay;
         if self.lru_gc_at.is_none_or(|at| target < at) {
             self.lru_gc_at = Some(target);
         }
     }
 
-    /// 定时器到点：线程池和主线程都闲着才真正回收，否则 5 秒后再看。
+    /// 定时器到点：没有活跃快照和后台导入/扫描时执行 LRU 淘汰，否则 5 秒后再试。
     fn run_lru_gc(&mut self) {
-        if !self.pool.is_idle()
-            || self.pending_requests > 0
-            || self.priming
+        self.lru_gc_at = None;
+        if self.shutdown_requested {
+            return;
+        }
+        if self.priming
             || self.loading
             || !self.pending_opens.is_empty()
             || !self.library_scans.is_empty()
+            || !self.host.trigger_lru_eviction()
         {
             self.lru_gc_at = Some(Instant::now() + Duration::from_secs(5));
             return;
         }
-        self.lru_gc_at = None;
-        self.host.trigger_lru_eviction();
+        // 完整的 LRU 淘汰已经顺带释放了重新导入后被取代的旧缓存
+        self.release_replaced_at = None;
         crate::release_idle_worker_memory();
     }
 
@@ -589,7 +588,6 @@ impl GlobalState {
         self.req_queue
             .incoming
             .register(request.id.clone(), (request.method.clone(), Instant::now()));
-        self.pending_requests += 1;
 
         if self.shutdown_requested {
             self.respond(Response::new_err(
@@ -1017,7 +1015,6 @@ impl GlobalState {
                 };
                 // 立刻回复"已取消"；任务稍后算完时发现请求已不在队列里，结果被丢弃
                 if let Some(response) = self.req_queue.incoming.cancel(id) {
-                    self.pending_requests = self.pending_requests.saturating_sub(1);
                     self.send(Message::Response(response));
                 }
             }
@@ -1128,7 +1125,7 @@ impl GlobalState {
                     });
                 }
                 // 关闭文件后稍等片刻（合并连续的关闭），空闲时回收不再需要的 LRU 缓存
-                self.schedule_lru_gc(Duration::from_secs(5));
+                self.schedule_lru_gc_soon(Duration::from_secs(5));
             }
             notif::DidSaveTextDocument::METHOD => {
                 let Some(p) = params::<notif::DidSaveTextDocument>(notification) else {

@@ -1432,10 +1432,20 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     used
 }
 
-/// 暂停（`true`）或恢复 [`used_identifiers_in_file`] 的 LRU 上限（和它属性里的值一致），
+/// 暂停（`true`）或恢复本 crate 所有带 LRU 查询的上限（和各自属性里的值一致），
 /// 见 `ide::AnalysisHost::release_replaced_results`。
-pub fn suspend_used_identifiers_lru(db: &mut dyn Db, suspend: bool) {
-    used_identifiers_in_file::set_lru_capacity(db, if suspend { usize::MAX } else { 64 });
+pub fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    let cap_64 = if suspend { usize::MAX } else { 64 };
+    let cap_256 = if suspend { usize::MAX } else { 256 };
+    let cap_2048 = if suspend { usize::MAX } else { 2048 };
+    used_identifiers_in_file::set_lru_capacity(db, cap_64);
+    bodies_tracked::set_lru_capacity(db, cap_256);
+    known_type_names::set_lru_capacity(db, cap_256);
+    default_diagnostics::set_lru_capacity(db, cap_256);
+    body_basic::set_lru_capacity(db, cap_2048);
+    body_full::set_lru_capacity(db, cap_2048);
+    may_be_static::suspend_lru(db, suspend);
+    view::suspend_lru(db, suspend);
 }
 
 /// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
