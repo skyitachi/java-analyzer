@@ -1,0 +1,16 @@
+crates/ide-completion/src/chain.rs
+  h_5a1c62fd74efa2 450-451,456
+crates/ide-completion/src/completions.rs
+  h_5a1c62fd74efa2 1073
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a16a891234ce4a303b240174004ada7a46deb1b2",
+  "prompts": {},
+  "humans": {
+    "h_5a1c62fd74efa2": {
+      "author": "skyitachi <skbysp@gmail.com>"
+    }
+  }
+}
