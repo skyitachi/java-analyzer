@@ -1,0 +1,27 @@
+crates/project-model/src/maven.rs
+  s_3d69676bbd2b88::t_72a308e9d3ce82 1242
+  s_3d69676bbd2b88::t_425d8edc640bdc 3240-3269,3275-3279,3286-3333
+  s_3d69676bbd2b88::t_ba5fa744b99e6d 999,1226-1227,1230,1235,1237,1240,1246,1400,1412
+  s_3d69676bbd2b88::t_a25580c1f59ff3 3270-3274,3280-3285
+  s_3d69676bbd2b88::t_2a8beed583034c 688-713,723,998,1228-1229,1231-1234,1236,1238-1239,1241,1243-1245,1247-1249,1393,1425,2517,2831
+crates/classfile/src/lib.rs
+  s_3d69676bbd2b88::t_36f976706454a2 18-21
+  s_3d69676bbd2b88::t_88e9471103a124 156-159,163
+  s_3d69676bbd2b88::t_a6925326cd9b34 179-180,182-183,185,200-213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.56-trip",
+  "base_commit_sha": "5788be02aa59c37f74a0a1237926c3566d5b7f16",
+  "prompts": {},
+  "sessions": {
+    "s_3d69676bbd2b88": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "553c65c0-e8ec-4cf0-9068-f6e392204a14",
+        "model": "claude-kr-claude-opus-5.5"
+      },
+      "human_author": "skyitachi <skbysp@gmail.com>"
+    }
+  }
+}
