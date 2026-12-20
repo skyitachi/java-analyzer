@@ -1,0 +1,34 @@
+crates/hir-ty/src/body_tree.rs
+  h_5a1c62fd74efa2 129-132
+crates/hir-ty/src/infer.rs
+  h_5a1c62fd74efa2 766-772
+crates/hir-ty/src/lib.rs
+  h_5a1c62fd74efa2 33-38
+crates/hir/src/lib.rs
+  h_5a1c62fd74efa2 36-39
+crates/ide-diagnostics/src/lib.rs
+  h_5a1c62fd74efa2 1430,1432-1443
+crates/ide-diagnostics/src/may_be_static.rs
+  h_5a1c62fd74efa2 17-20
+crates/ide-diagnostics/src/view.rs
+  h_5a1c62fd74efa2 276-279
+crates/ide/src/incremental_tests.rs
+  h_5a1c62fd74efa2 648-652
+crates/ide/src/lib.rs
+  h_5a1c62fd74efa2 222,224,244-249,251
+crates/java-analyzer/src/global_state.rs
+  h_5a1c62fd74efa2 464,468-469,476,478-482,486,491-492,1125
+crates/java-analyzer/src/task_pool.rs
+  h_5a1c62fd74efa2 111-112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "91108a50f52ccc8efb963d0d6477a94dca111a88",
+  "prompts": {},
+  "humans": {
+    "h_5a1c62fd74efa2": {
+      "author": "skyitachi <skbysp@gmail.com>"
+    }
+  }
+}
