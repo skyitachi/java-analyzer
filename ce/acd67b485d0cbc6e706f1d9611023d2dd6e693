@@ -1,0 +1,18 @@
+crates/hir/src/lib.rs
+  h_5a1c62fd74efa2 37-39
+crates/java-analyzer/src/global_state.rs
+  h_5a1c62fd74efa2 490-491
+crates/project-model/src/maven.rs
+  h_5a1c62fd74efa2 1072-1076,1084-1085,1468,1766,1770
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ceacd67b485d0cbc6e706f1d9611023d2dd6e693",
+  "prompts": {},
+  "humans": {
+    "h_5a1c62fd74efa2": {
+      "author": "skyitachi <skbysp@gmail.com>"
+    }
+  }
+}
