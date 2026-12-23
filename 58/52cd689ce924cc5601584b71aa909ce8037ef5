@@ -1,0 +1,22 @@
+Cargo.lock
+  h_5a1c62fd74efa2 1009-1021
+crates/mem-stats/Cargo.toml
+  h_5a1c62fd74efa2 1-26
+crates/mem-stats/src/main.rs
+  h_5a1c62fd74efa2 1-549
+docs/perf-memory-analysis.md
+  h_5a1c62fd74efa2 217,292,294-305
+scripts/mem-ab.py
+  h_5a1c62fd74efa2 1-293
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5852cd689ce924cc5601584b71aa909ce8037ef5",
+  "prompts": {},
+  "humans": {
+    "h_5a1c62fd74efa2": {
+      "author": "skyitachi <skbysp@gmail.com>"
+    }
+  }
+}
