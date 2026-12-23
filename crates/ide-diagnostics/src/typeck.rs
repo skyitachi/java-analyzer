@@ -4747,10 +4747,11 @@ fn selector_type_declared(
         return false;
     };
     let local = result.local(*id);
+    let decl_range = result.local_decl_range(*id);
     match local.kind {
         LocalKind::Param => true,
-        LocalKind::Local if body.text_range().contains_range(local.decl_range) => {
-            let decl = match body.covering_element(local.decl_range) {
+        LocalKind::Local if body.text_range().contains_range(decl_range) => {
+            let decl = match body.covering_element(decl_range) {
                 syntax::NodeOrToken::Node(node) => Some(node),
                 syntax::NodeOrToken::Token(token) => token.parent(),
             };
