@@ -487,8 +487,8 @@ impl GlobalState {
             self.lru_gc_at = Some(Instant::now() + Duration::from_secs(5));
             return;
         }
-        // 完整的 LRU 淘汰已经顺带释放了重新导入后被取代的旧缓存
-        self.release_replaced_at = None;
+        // 普通 LRU 淘汰只把值压到上限，不清空被取代的旧一代缓存；若已安排
+        // `release_replaced_results`，保留它，由那次完整淘汰释放。
         crate::release_idle_worker_memory();
     }
 

@@ -1069,6 +1069,11 @@ struct Managed {
 // `kotlin-bom` 管理的 `kotlin-stdlib-common:pom` 不能改 jar 依赖的版本
 type ManagedKey = (String, String, String, Option<String>);
 
+/// 受管条目表：受管键 → 受管版本信息。
+type ManagedMap = FxHashMap<ManagedKey, Managed>;
+/// 导入的 BOM 组合（路径与读取身份，依次）。
+type ImportedManagedKey = Vec<(PathBuf, PomRole)>;
+
 /// 一个 POM 的有效 `<dependencyManagement>`：自己（含继承来的）声明的条目优先，其次是导入的 BOM，
 /// 先导入的优先。
 ///
@@ -1076,8 +1081,8 @@ type ManagedKey = (String, String, String, Option<String>);
 /// （见 [`Resolver::imported_managed`]），不在每个 POM 里各复制一份。
 #[derive(Clone, Debug, Default)]
 struct ManagedTable {
-    own: FxHashMap<ManagedKey, Managed>,
-    imported: Arc<FxHashMap<ManagedKey, Managed>>,
+    own: ManagedMap,
+    imported: Arc<ManagedMap>,
 }
 
 impl ManagedTable {
@@ -1460,7 +1465,7 @@ struct Resolver {
     /// [`Resolver::relocate`] 的结果：(坐标, 版本) → relocation 之后的 (坐标, 版本)
     relocations: FxHashMap<(Coord, String), (Coord, String)>,
     /// [`Resolver::imported_managed`] 的结果：按导入的 BOM（路径与读取身份，依次）共享
-    imported_managed: FxHashMap<Vec<(PathBuf, PomRole)>, Arc<FxHashMap<ManagedKey, Managed>>>,
+    imported_managed: FxHashMap<ImportedManagedKey, Arc<ManagedMap>>,
 }
 
 /// 时间戳快照版本（`1.0-20240101.120000-3`）的基础版本 `1.0-SNAPSHOT`；别的版本返回 `None`。
@@ -1758,11 +1763,11 @@ impl Resolver {
     fn imported_managed(
         &mut self,
         boms: Vec<(PathBuf, PomRole, Arc<Effective>)>,
-    ) -> Arc<FxHashMap<ManagedKey, Managed>> {
+    ) -> Arc<ManagedMap> {
         if boms.is_empty() {
             return Arc::default();
         }
-        let key: Vec<(PathBuf, PomRole)> = boms
+        let key: ImportedManagedKey = boms
             .iter()
             .map(|(path, role, _)| (path.clone(), *role))
             .collect();
