@@ -214,8 +214,7 @@ Stage 定义：Stage 0 进程基线；1 `load_projects`；2 `build_class_path`�
 **P2：LSP 空闲 / `didClose` 触发 Salsa LRU 回收**
 
 - `ide::AnalysisHost::trigger_lru_eviction(&mut self)` 直接调用 `salsa::Database::trigger_lru_eviction`：不推进 revision、不使未超限缓存失效。
-- `java-analyzer::task_pool::TaskPool` 增加 `Arc<AtomicUsize>` 在途任务计数和 RAII `Drop` 守卫（任务完成或 panic 展开都会递减），提供 `is_idle()`。
-- `java-analyzer::GlobalState` 增加 `lru_gc_at` 计时器：`didCloseTextDocument` 安排 5 秒后回收，每次回复 LSP 请求安排 30 秒后回收（保留更早的截止时间）；到点时若线程池不空闲、仍有未回复请求、正在预热 / 导入、存在 `pending_opens` 或 `library_scans`，则 5 秒后再检查且绝不打断活跃工作；否则调用 `host.trigger_lru_eviction()` 和 `release_idle_worker_memory()` 把 mimalloc 空闲页还给系统。
+- `java-analyzer::GlobalState` 增加 `lru_gc_at` 计时器：`didCloseTextDocument` 安排 5 秒后回收，每次回复 LSP 请求安排 30 秒后回收（保留更早的截止时间）；到点时若正在预热 / 导入、存在 `pending_opens` 或 `library_scans`，或 `host.trigger_lru_eviction()` 返回 `false`（仍有活跃快照，`is_only_handle()` 为假），则 5 秒后再检查且绝不打断活跃工作；否则执行 LRU 淘汰并调用 `release_idle_worker_memory()` 把 mimalloc 空闲页还给系统。若已安排 `release_replaced_results`，空闲回收不会取消它。
 
 ### 6.4 精确堆对比：Pre-P0 vs P0 vs P0 + P1
 
@@ -290,5 +289,17 @@ Salsa 0.23 的 LRU 淘汰在 `function/memo.rs::evict_value_from_memo_for` 中�
 
 ### 6.7 测试验证
 
-- `cargo test --workspace` 全量通过，0 失败（仅 `decompiler` 1 个既有 ignored）；其中 `ide` **387 passed**（含新增 `incremental_tests::trigger_lru_eviction_keeps_cached_queries_valid`，验证 `trigger_lru_eviction()` 后缓存查询与高耐久度查询零重算、编辑后仍只重推断受影响的一个体）、`ide_diagnostics` **440 passed**、`ide_completion` **78 passed**、`ide_db` **38 passed**、`java_analyzer` **132 passed**（含新增 `task_pool::tests::is_idle_tracks_in_flight_jobs`）、`classfile` 22、`project_model` 131、`hir_def` 36、`hir` 2、`base_db` 7、`dap` 56 + 31、`parser` 16、`vfs` 12、`syntax` 23、`xtask` 4。
+- `cargo test --workspace` 全量通过，0 失败（仅 `decompiler` 1 个既有 ignored），共 **1,700 passed**（当前 `bd022c7`）：`ide` **443**（含新增 `incremental_tests::trigger_lru_eviction_keeps_cached_queries_valid`，验证 `trigger_lru_eviction()` 后缓存查询与高耐久度查询零重算、编辑后仍只重推断受影响的一个体）、`ide_diagnostics` **459**、`ide_completion` **205**、`ide_db` **40**、`java_analyzer` **144**、`classfile` 23、`project_model` 154、`hir_def` 36、`hir` 2、`base_db` 7、`dap` 96、`parser` 16、`vfs` 14、`syntax` 23、`xtask` 4、`evals` 21、`decompiler` 9、`test-fixture` 4。
 - 修改文件编译零警告；端到端 `analysis-stats` 在 `spring-ai-alibaba` 和 `elasticsearch` 上的语法错误、语义错误、类型已知率与诊断计数均与优化前完全一致。
+
+### 6.8 外部统计工具 `ja-mem-stats`
+
+仓库内的 `crates/mem-stats`（bin `ja-mem-stats`）以独立进程统计内存，不进入 `java-analyzer` 二进制：自定义 `GlobalAlloc` 包 `System`，按 `Relaxed` 原子计数记录 `alloc_bytes` / `free_bytes` / `live` / `peak` 及分配、释放、重分配次数，并按 `load_projects` → `build_class_paths` → `load_sources` → `apply_change` → `prime_caches` → `diagnostics` → `lru_eviction` → `release_all` 分阶段打印增量；结束时校验 `alloc - free == live`。
+
+```text
+cargo run --release -p mem-stats -- --offline <工程目录>
+```
+
+`--offline` 禁止调用 `mvn` / `gradle` 外部命令，便于在不同分支上复现同一输入；需要绝对可比的 RSS 时再用 `/usr/bin/time -v` 或 Linux 下工具打印的 `VmRSS` / `VmHWM`。
+
+自动化 A/B：`scripts/mem-ab.py --runs 2 <工程目录>` 会为 `--baseline`（默认 `origin/main`）创建临时 worktree、把当前 `crates/mem-stats` 注入旧基线并用 `--no-default-features` 构建，共享临时 target 目录构建两版二进制后以 `--json --offline` 运行，输出分阶段 `delta_live` / `peak` / `alloc_bytes` / `free_bytes` / 次数 / 耗时的 baseline-perf-delta 对比表。`elapsed_ms` 受计数分配器原子计数在多线程下的争用影响，只能粗略参考，性能计时仍以不带插桩的 `analysis-stats` 为准。
