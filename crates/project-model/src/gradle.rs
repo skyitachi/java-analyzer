@@ -1112,6 +1112,8 @@ const EXPORT_ARGS: &[&str] = &[
     // 导出任务在执行时读工程模型，和配置缓存不兼容；旧版本 Gradle 不认识的系统属性会被忽略
     "-Dorg.gradle.configuration-cache=false",
     "-Dorg.gradle.unsafe.configuration-cache=false",
+    // 工程可把弃用警告设为 fail；init script 读取模型会触发 Gradle 的弃用提示，不该让导出失败
+    "-Dorg.gradle.warning.mode=none",
     "-q",
     "--console=plain",
     ":javaAnalyzerModels",
